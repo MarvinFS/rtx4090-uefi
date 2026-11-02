@@ -41,7 +41,7 @@ static struct {
     start_sets_bme,start_rewrites_devctl,enable_noop,stop_leaves_record,stop_sets_bme,disable_noop,disable_keeps_cached_bm;
   int stop_moves_dword; /* config dword the driver Stop changes (0: none) */
   int disable_moves_dword; /* config dword Attributes(Disable) also changes (0: none) */
-  EFI_STATUS disable_status;
+  EFI_STATUS disable_status,locate_pci_status;
   /* state */
   BOOLEAN driver_bound;int child_idx[4];
   /* counters / records */
@@ -53,7 +53,7 @@ static struct {
 #define H(i) ((EFI_HANDLE)&Fg.h[i])
 
 static struct {
-  EFI_PCI_IO_PROTOCOL io,io2,bridge_io,igpu_io;
+  EFI_PCI_IO_PROTOCOL io,io2;
   UINT8 cfg[256];UINT64 attrs;UINTN seg,bus,dev,fun;UINT64 bar_base,bar_len;
   int pci_writes,mem_writes,enable_n,disable_n,bm_enables;UINT64 enable_args[8],disable_args[8];
   struct {UINT32 off,val;} regs[16];int nregs;
@@ -234,8 +234,43 @@ static EFI_STATUS EFIAPI pc_bar_attributes(EFI_PCI_IO_PROTOCOL *p,UINT8 bar,UINT
   d->AddrRangeMax=Pc.bar_base+Pc.bar_len-1;d->AddrTranslationOffset=0;d->AddrLen=Pc.bar_len;
   buf[sizeof(*d)]=0x79;*res=buf;return EFI_SUCCESS;
 }
+/* ---- the other PCI functions: a config space each, the This pointer selects which ---- */
+#define FG_FNS 12
+typedef struct {EFI_PCI_IO_PROTOCOL io;UINT8 cfg[256];UINTN seg,bus,dev,fun;int writes;BOOLEAN read_fail,write_fail,stuck;} FG_FN;
+static FG_FN FgFn[FG_FNS];
+enum {FN_ROOT,FN_IGPU,FN_EXTRA};
+static UINT16 fn_cmd(int k){UINT16 v;memcpy(&v,FgFn[k].cfg+4,2);return v;}
+static void fn_cmd_set(int k,UINT16 v){memcpy(FgFn[k].cfg+4,&v,2);}
+static EFI_STATUS EFIAPI fn_read(EFI_PCI_IO_PROTOCOL *p,EFI_PCI_IO_PROTOCOL_WIDTH w,UINT32 off,UINTN n,VOID *buf){
+  FG_FN *f=(FG_FN *)p;UINTN sz=(UINTN)1<<w;
+  if(w>EfiPciIoWidthUint32||!n||off>256||sz*n>256-off)return EFI_INVALID_PARAMETER;
+  if(f->read_fail)return EFI_DEVICE_ERROR;
+  memcpy(buf,f->cfg+off,sz*n);return EFI_SUCCESS;
+}
+static EFI_STATUS EFIAPI fn_write(EFI_PCI_IO_PROTOCOL *p,EFI_PCI_IO_PROTOCOL_WIDTH w,UINT32 off,UINTN n,VOID *buf){
+  FG_FN *f=(FG_FN *)p;UINTN sz=(UINTN)1<<w;
+  if(w>EfiPciIoWidthUint32||!n||off>256||sz*n>256-off)return EFI_INVALID_PARAMETER;
+  f->writes++;
+  if(f->write_fail)return EFI_DEVICE_ERROR;
+  if(!f->stuck)memcpy(f->cfg+off,buf,sz*n); /* stuck: claims success, changes nothing */
+  return EFI_SUCCESS;
+}
+static EFI_STATUS EFIAPI fn_location(EFI_PCI_IO_PROTOCOL *p,UINTN *s,UINTN *b,UINTN *d,UINTN *fun){
+  FG_FN *f=(FG_FN *)p;*s=f->seg;*b=f->bus;*d=f->dev;*fun=f->fun;return EFI_SUCCESS;
+}
+/* bridge: a type 1 header with this secondary..subordinate range. Otherwise a type 0 header, whose bytes at the
+   same offsets are a BAR and must not be read as bus numbers. */
+static void fn_init(int k,UINTN seg,UINTN bus,UINTN dev,UINTN fun,int bridge,int sec,int sub,UINT16 command){
+  FG_FN *f=&FgFn[k];memset(f,0,sizeof(*f));
+  f->io.Pci.Read=fn_read;f->io.Pci.Write=fn_write;f->io.GetLocation=fn_location;
+  f->seg=seg;f->bus=bus;f->dev=dev;f->fun=fun;
+  f->cfg[0x0b]=bridge?0x06:0x03;f->cfg[0x0a]=bridge?0x04:0x00;f->cfg[0x0e]=bridge?1:0;
+  f->cfg[0x19]=(UINT8)sec;f->cfg[0x1a]=(UINT8)sub;fn_cmd_set(k,command);
+}
 static void pc_init(void){
   memset(&Pc,0,sizeof(Pc));
+  fn_init(FN_ROOT,0,0,1,1,1,1,1,0x0007);
+  fn_init(FN_IGPU,0,0x10,0,0,0,1,1,0x0007);
   for(int i=0;i<64;i++)cfg_set(i,SurveyConfig[i]);
   Pc.io.Pci.Read=pc_cfg_read;Pc.io.Pci.Write=pc_cfg_write;Pc.io.Mem.Read=pc_mem_read;Pc.io.Mem.Write=pc_mem_write;
   Pc.io.GetLocation=pc_location;Pc.io.Attributes=pc_attributes;Pc.io.GetBarAttributes=pc_bar_attributes;
@@ -318,6 +353,7 @@ static EFI_STATUS EFIAPI bs_handle(EFI_HANDLE h,EFI_GUID *g,VOID **iface){
 }
 static EFI_STATUS EFIAPI bs_locate_buffer(EFI_LOCATE_SEARCH_TYPE t,EFI_GUID *g,VOID *key,UINTN *n,EFI_HANDLE **buf){
   (void)key;*n=0;*buf=NULL;if(t!=ByProtocol)return EFI_UNSUPPORTED;
+  if(Fg.locate_pci_status&&!memcmp(g,&G_PCI,sizeof(EFI_GUID)))return Fg.locate_pci_status;
   EFI_HANDLE *a=calloc(H_COUNT,sizeof(*a));int c=0;
   for(int i=0;i<H_COUNT;i++)if(fg_find(H(i),g))a[c++]=H(i);
   if(!c){free(a);return EFI_NOT_FOUND;}
@@ -380,8 +416,8 @@ static void fg_build(void){
   at=dp_root(Fg.path[H_GPU]);at=dp_pci(Fg.path[H_GPU],at,Fg.cfg.root_dev,Fg.cfg.root_fn);at=dp_pci(Fg.path[H_GPU],at,0,0);dp_end(Fg.path[H_GPU],at);
   at=dp_root(Fg.path[H_IGPU]);at=dp_pci(Fg.path[H_IGPU],at,8,1);at=dp_pci(Fg.path[H_IGPU],at,0,0);dp_end(Fg.path[H_IGPU],at);
   /* PCI hierarchy */
-  fg_add_proto(H_BRIDGE,&G_PATH,Fg.path[H_BRIDGE]);fg_add_proto(H_BRIDGE,&G_PCI,&Pc.bridge_io);
-  fg_add_proto(H_IGPU,&G_PATH,Fg.path[H_IGPU]);fg_add_proto(H_IGPU,&G_PCI,&Pc.igpu_io);
+  fg_add_proto(H_BRIDGE,&G_PATH,Fg.path[H_BRIDGE]);fg_add_proto(H_BRIDGE,&G_PCI,&FgFn[FN_ROOT].io);
+  fg_add_proto(H_IGPU,&G_PATH,Fg.path[H_IGPU]);fg_add_proto(H_IGPU,&G_PCI,&FgFn[FN_IGPU].io);
   Fg.h[H_CORE].live=1;Fg.h[H_IMG].live=1;Fg.h[H_OTHER].live=1;Fg.h[H_GFX].live=1;Fg.h[H_SPLIT].live=1;Fg.h[H_EDID].live=1;Fg.h[H_FW].live=1;
   /* the GPU handle, protocol order as surveyed */
   fg_add_proto(H_GPU,&G_VENDOR_A,&FgDummy[1]);
@@ -428,12 +464,14 @@ static void fg_build(void){
   FgSt.BootServices=&FgBs;FgSt.ConsoleInHandle=H(H_CON);FgSt.ConIn=&FgIn;FgSt.ConsoleOutHandle=H(H_CON);FgSt.ConOut=&FgOut;
   FgSt.StandardErrorHandle=H(H_CON);FgSt.StdErr=&FgErr;
 }
+/* One more PCI function on a handle of its own. */
+static void fg_fn_add(int k){int i=fg_free_slot();memset(&Fg.h[i],0,sizeof(Fg.h[i]));fg_add_proto(i,&G_PCI,&FgFn[k].io);}
 static void fg_defaults(void){
   memset(&Fg.cfg,0,sizeof(Fg.cfg));Fg.cfg.root_dev=1;Fg.cfg.root_fn=1;Fg.cfg.nchild=1;Fg.cfg.driver=1;
   Fg.disc_mode=DISC_OK;Fg.disc_status=EFI_DEVICE_ERROR;Fg.connect_status=EFI_SUCCESS;Fg.enable_status=EFI_SUCCESS;
   Fg.stop_clears_decode=Fg.stop_perturbs_status=Fg.stop_replaces_pciio=FALSE;Fg.connect_creates_children=TRUE;
   Fg.start_sets_bme=Fg.start_rewrites_devctl=Fg.enable_noop=Fg.stop_leaves_record=Fg.stop_sets_bme=FALSE;
-  Fg.disable_noop=Fg.disable_keeps_cached_bm=FALSE;Fg.stop_moves_dword=Fg.disable_moves_dword=0;Fg.disable_status=EFI_SUCCESS;
+  Fg.disable_noop=Fg.disable_keeps_cached_bm=FALSE;Fg.stop_moves_dword=Fg.disable_moves_dword=0;Fg.disable_status=Fg.locate_pci_status=EFI_SUCCESS;
   Fg.disconnect_calls=Fg.connect_calls=Fg.exclusive_opens=Fg.close_calls=0;Fg.disc_ctrl=Fg.disc_drv=Fg.disc_child=NULL;
   Fg.conn_ctrl=NULL;Fg.conn_drv[0]=Fg.conn_drv[1]=NULL;Fg.conn_recursive=FALSE;
   Fg.tpl=(int)TPL_APPLICATION;Fg.section=0;Fg.last_pph_section=Fg.excl_section=Fg.excl_pph_section=-1;Fg.tpl_violations=0;Fg.ntrace=0;

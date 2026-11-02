@@ -33,7 +33,7 @@ typedef struct {
 typedef struct {
   EFI_SYSTEM_TABLE *table;EFI_HANDLE self,pci,console_out,console_in,console_err;
   EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL *text,*err;EFI_SIMPLE_TEXT_INPUT_PROTOCOL *keys;UINTN key_read;
-  OWNER owner;UINT32 config[64];UINT64 attributes;BOOLEAN ready,mutated,claimed,bme_entry;
+  OWNER owner;UINT32 config[64];UINT64 attributes;BOOLEAN ready,mutated,claimed,bme_entry,no_reconnect,display_lost;
 } PLAN;
 static PLAN Plan;
 static EFI_GUID PciGuid=EFI_PCI_IO_PROTOCOL_GUID,PathGuid=EFI_DEVICE_PATH_PROTOCOL_GUID,GopGuid=EFI_GRAPHICS_OUTPUT_PROTOCOL_GUID;
@@ -205,7 +205,7 @@ static EFI_STATUS GopCount(UINTN *screens,UINTN *rest) {
     s=Gu.bs->HandleProtocol(h[i],&GopGuid,(VOID **)&g);
     if(EFI_ERROR(s)||!g){s=EFI_COMPROMISED_DATA;break;}
     if(!g->Mode||(!g->Mode->FrameBufferBase&&!g->Mode->FrameBufferSize))continue; /* virtual / blt-only */
-    if(Gu.bs->HandleProtocol(h[i],&PathGuid,(VOID **)&path)!=EFI_SUCCESS||!path){s=EFI_UNSUPPORTED;break;}
+    if(Gu.bs->HandleProtocol(h[i],&PathGuid,(VOID **)&path)!=EFI_SUCCESS||!path)continue; /* a firmware console splitter's */
     EFI_HANDLE parent=NULL;EFI_DEVICE_PATH_PROTOCOL *left=path;
     if(EFI_ERROR(Gu.bs->LocateDevicePath(&PciGuid,&left,&parent))||parent!=Gu.handle)continue; /* another device's */
     s=GpuPath(h[i],&path,&bytes);if(EFI_ERROR(s))break; /* ours, malformed path */
@@ -213,6 +213,17 @@ static EFI_STATUS GopCount(UINTN *screens,UINTN *rest) {
   }
   if(h)Gu.bs->FreePool(h);
   return s;
+}
+/* Any GOP without a device path, whatever its mode: a firmware console splitter that outlives the driver. */
+static BOOLEAN PathlessGop(VOID) {
+  EFI_HANDLE *h=NULL;UINTN count=0;BOOLEAN found=FALSE;
+  if(Gu.bs->LocateHandleBuffer(ByProtocol,&GopGuid,NULL,&count,&h)!=EFI_SUCCESS)return FALSE;
+  for(UINTN i=0;h&&i<count;i++) {
+    EFI_DEVICE_PATH_PROTOCOL *path=NULL;
+    if(Gu.bs->HandleProtocol(h[i],&PathGuid,(VOID **)&path)!=EFI_SUCCESS||!path)found=TRUE;
+  }
+  if(h)Gu.bs->FreePool(h);
+  return found;
 }
 /* attached: the driver's screens are back (at least one if it had any); released: no GOP of this GPU remains. */
 static BOOLEAN Gops(BOOLEAN attached) {
@@ -292,6 +303,9 @@ EFI_STATUS GuRelPreflight(EFI_SYSTEM_TABLE *t,EFI_HANDLE self,EFI_HANDLE pci) {
   if(s==EFI_SUCCESS)s=FindOwner(&Plan.owner,TRUE);
   if(s==EFI_SUCCESS&&!Gops(TRUE))s=EFI_NOT_READY;
   if(s==EFI_SUCCESS&&Alive()!=EFI_SUCCESS)s=EFI_NOT_READY;
+  if(s==EFI_SUCCESS)s=GuFindBridges();
+  if(s==EFI_SUCCESS)Plan.no_reconnect=GuBootMarker(L"\\GPU4090-ASSETS\\no-reconnect.txt");
+  if(s==EFI_SUCCESS&&Plan.no_reconnect)NOTE("no-reconnect.txt found: the firmware display driver stays off after the release\n");
   if(s==EFI_SUCCESS)NOTE("release preflight: slot=%zu:%zu:%zu.%zu bar0=%#llx attributes=%#llx driver=%u display_children=%zu bme_entry=%u\n",
     seg,bus,dev,fun,(unsigned long long)Gu.bar_base,(unsigned long long)Plan.attributes,Plan.owner.agent!=NULL,(size_t)Plan.owner.child_count,Plan.bme_entry);
   for(UINTN i=0;s==EFI_SUCCESS&&i<Plan.owner.child_count;i++){
@@ -426,7 +440,9 @@ BOOLEAN GuRelReleased(VOID) {
   if(failed)NOTE("release check failed: %s fault=%u flrs=%u\n",failed,Gu.fault,Gu.flrs);
   return !failed;
 }
-/* Close the claim and connect the same driver again; shared by Finish and Recover. */
+/* Close the claim and connect the same driver again; shared by Finish and Recover. The display is a convenience
+   here: Windows starts its own console, so a driver that does not come back is logged and not an error. With a
+   console splitter still present, a recursive connect rebuilds the console over it and some AMI boards reset. */
 static EFI_STATUS Reconnect(BOOLEAN *gop) {
   UINT32 c[64];*gop=FALSE;
   if(Gu.owned) {
@@ -436,15 +452,15 @@ static EFI_STATUS Reconnect(BOOLEAN *gop) {
     Plan.claimed=FALSE;Gu.owned=FALSE;
   }
   EFI_STATUS s=EFI_SUCCESS;
-  if(Plan.owner.agent) {
-    EFI_HANDLE drivers[2]={Plan.owner.agent,NULL};
-    s=Gu.bs->ConnectController(Gu.handle,drivers,NULL,TRUE);
+  if(Plan.owner.agent&&!Plan.no_reconnect) {
+    EFI_HANDLE drivers[2]={Plan.owner.agent,NULL};BOOLEAN recursive=!PathlessGop();
+    NOTE("ConnectController: begin recursive=%u\n",recursive); /* durable: the last line if the firmware hangs in the call */
+    s=Gu.bs->ConnectController(Gu.handle,drivers,NULL,recursive);
     NOTE("ConnectController: status=%#llx\n",(unsigned long long)s);
-    if(EFI_ERROR(s))return s;
   }
   EFI_TPL old=Gu.bs->RaiseTPL(TPL_NOTIFY);s=Refresh();Gu.bs->RestoreTPL(old);
   if(EFI_ERROR(s))return s;
-  *gop=Gops(TRUE);
+  *gop=Gops(TRUE);Plan.display_lost=!*gop;
   s=ReadConfig(c);
   /* After reconnect the command register must be the original one and bus master clear. */
   if(!EFI_ERROR(s)&&!SameAfterDriver(c)){SameConfig(c,Plan.config,TRUE);s=EFI_NOT_READY;}
@@ -475,7 +491,9 @@ BOOLEAN GuRelReadyForWindows(BOOLEAN unlocked) {
   if(!Plan.ready||!Plan.mutated||Plan.claimed||Gu.owned||Gu.fault||!GuSafeToReturn())return FALSE;
   if(unlocked?(!Gu.quiesced||Gu.flrs!=1):(Gu.started||Gu.flrs))return FALSE;
   UINT32 c[64];
-  if(Alive()!=EFI_SUCCESS||!Gops(TRUE)||ReadConfig(c)!=EFI_SUCCESS||!SameAfterDriver(c))return FALSE;
+  /* The console only matters to a stock start whose display came back; an unlock is judged by the card below. */
+  if(!unlocked&&!Plan.display_lost&&(Alive()!=EFI_SUCCESS||!Gops(TRUE)))return FALSE;
+  if(ReadConfig(c)!=EFI_SUCCESS||!SameAfterDriver(c))return FALSE;
   UINT32 chip=GuRead32(0),cpu=GuRead32(0x110100),hi=GuRead32(0x1fa828);
   UINT32 ss0=GuRead32(0x82381c),ss1=GuRead32(0x823820),readout=GuRead32(0x823818),plm=GuRead32(0x823804);
   if(Gu.fault||chip==0xffffffff||(chip&0xffff0000)==0xbadf0000||cpu==0xffffffff||(cpu&0xffff0000)==0xbadf0000)return FALSE;

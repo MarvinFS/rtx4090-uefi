@@ -170,7 +170,9 @@ def main():
                     math_mode=16, seed=20261024, warmup_seconds=args.warmup,
                     note='cuBLAS GEMM throughput, not register-resident instruction rate or proof of unlock',
                     initial_telemetry=telemetry(), results=[])
+        # Compute types from cublas_api.h: 68 CUBLAS_COMPUTE_32F, 69 _32F_PEDANTIC, 77 _32F_FAST_TF32.
         modes = [('fp32_pedantic', torch.float32, 0, 69),
+                 ('tf32_fp32', torch.float32, 0, 77),
                  ('fp16_fp32', torch.float16, 2, 68),
                  ('bf16_fp32', torch.bfloat16, 14, 68)]
         for mode in modes:

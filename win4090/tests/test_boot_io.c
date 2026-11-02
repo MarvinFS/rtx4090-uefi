@@ -300,6 +300,20 @@ static void load_real_assets(const char *dir) {
 static void put_assets(FVol *v) {
   for(int i=0;i<5;i++){char p[128];snprintf(p,sizeof p,"\\GPU4090-ASSETS\\%s",AssetFile[i]);fv_put(v,p,AssetData[i],AssetSize[i],0);}
 }
+static void t_marker(void) {
+  static const CHAR16 name[]=L"\\GPU4090-ASSETS\\no-reconnect.txt";
+  Case="marker: no volume open yet";
+  reset();world();put_assets(V[V_USB]);fv_put(V[V_USB],"\\GPU4090-ASSETS\\no-reconnect.txt",AssetData[0],0,0);
+  CHECK(!GuBootMarker(name));tidy();
+  Case="marker: absent";
+  reset();world();put_assets(V[V_USB]);CHECK(open_on(V[V_USB])==EFI_SUCCESS);CHECK(!GuBootMarker(name));CHECK(!Gu.fault);tidy();
+  Case="marker: present, empty";
+  reset();world();put_assets(V[V_USB]);fv_put(V[V_USB],"\\GPU4090-ASSETS\\no-reconnect.txt",AssetData[0],0,0);
+  CHECK(open_on(V[V_USB])==EFI_SUCCESS);CHECK(GuBootMarker(name));CHECK(GuBootMarker(name));CHECK(!Gu.fault);tidy();
+  Case="marker: on another volume does not count";
+  reset();world();put_assets(V[V_USB]);fv_put(V[V_C],"\\GPU4090-ASSETS\\no-reconnect.txt",AssetData[0],0,0);
+  CHECK(open_on(V[V_USB])==EFI_SUCCESS);CHECK(!GuBootMarker(name));tidy();
+}
 static void t_assets(void) {
   static const char *want[5]={"gpu-unlock/610.43.03/booter_load_ad102.bin","gpu-unlock/610.43.03/v67-ad102-610.43.03-four-plm.bin",
     "gpu-unlock/610.43.03/gsp_ga10x.bin","gpu-unlock/610.43.03/gsp_boot_ad102.bin","gpu-unlock/610.43.03/gsp_boot_desc_ad102.bin"};
@@ -566,7 +580,7 @@ static void t_menu(void) {
 
 int main(int argc,char **argv) {
   load_real_assets(argc>1?argv[1]:"/usr/lib/firmware/gpu-unlock/610.43.03");
-  t_open_homes();t_open_failures();t_ring();t_console();t_assets();t_windows();t_start();t_halt();t_menu();
+  t_open_homes();t_open_failures();t_ring();t_console();t_marker();t_assets();t_windows();t_start();t_halt();t_menu();
   printf("boot_io: %u checks, all scenarios PASS (fake EFI environment, real survey device paths and Boot0000)\n",Checks);
   return 0;
 }

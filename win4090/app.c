@@ -165,13 +165,14 @@ EFI_STATUS EFIAPI GU_ENTRY(EFI_HANDLE image,EFI_SYSTEM_TABLE *t) {
     gpu_unlock_610_release_shared(&shared);
     /* Also covers failures before GuStarted, including a bus-master enable that did not read back. */
     EFI_STATUS contained=GuClearMaster();
-    LOG("Transaction result=%d containment=%#llx safe=%u retained=%u started=%u quiesced=%u flrs=%u DMA_live=%u\n",
-      result,(unsigned long long)contained,GuSafeToReturn(),Gu.retained,Gu.started,Gu.quiesced,Gu.flrs,Gu.dma_count);
+    LOG("Transaction result=%d containment=%#llx bridge_restore=%#llx safe=%u retained=%u started=%u quiesced=%u flrs=%u DMA_live=%u\n",
+      result,(unsigned long long)contained,(unsigned long long)Gu.bridge_status,GuSafeToReturn(),Gu.retained,Gu.started,Gu.quiesced,Gu.flrs,Gu.dma_count);
     if(result||Gu.fault||EFI_ERROR(contained)||!GuSafeToReturn()){s=EFI_DEVICE_ERROR;goto failed;}
     BOOLEAN gop=FALSE;stage="display-reconnect";
-    s=GuRelFinish(&gop);if(s!=EFI_SUCCESS||!gop||Gu.fault)goto failed;
+    /* A display that did not come back is not a failure: Windows starts its own console. */
+    s=GuRelFinish(&gop);if(s!=EFI_SUCCESS||Gu.fault)goto failed;
     /* The final pre-Windows check runs after the log closes: this line is not proof of a Windows start. */
-    LOG("TRANSACTION OK: hardware readbacks passed, DMA released, display driver reconnected; final pre-Windows check follows unlogged\n");
+    LOG("TRANSACTION OK: hardware readbacks passed, DMA released, display driver %s; final pre-Windows check follows unlogged\n",gop?"reconnected":"not back");
     GuBootNote("Unlocked. Starting Windows.\n");
     stage="close-log";s=GuBootClose();if(s!=EFI_SUCCESS||Gu.fault)goto failed;
     stage="final-verification";if(!GuRelReadyForWindows(TRUE)){s=EFI_NOT_READY;goto failed;}
@@ -198,9 +199,9 @@ failed:
     /* Display released, GPU untouched: put the driver back, verify, then stock Windows. */
     BOOLEAN gop=FALSE;EFI_STATUS r=GuRelRecover(&gop);
     LOG("recovery: status=%#llx gop=%u\n",(unsigned long long)r,gop);
-    if(r==EFI_SUCCESS&&gop&&!Gu.fault) {
+    if(r==EFI_SUCCESS&&!Gu.fault) {
       (VOID)GuBootClose();
-      if(GuRelReadyForWindows(FALSE)){GuBootNote("Display restored. Starting Windows without the mod.\n");return StockWindows(NULL,0);}
+      if(GuRelReadyForWindows(FALSE)){GuBootNote("Starting Windows without the mod.\n");return StockWindows(NULL,0);}
     }
     (VOID)GuBootClose();GuBootHalt();return EFI_ABORTED;
   }

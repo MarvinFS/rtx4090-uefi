@@ -72,6 +72,9 @@ struct GU_DMA {
   UINTN bytes, pages;
   BOOLEAN mapped;
 };
+/* A PCI bridge between the root complex and the GPU. */
+#define GU_MAX_BRIDGES 8U
+typedef struct {EFI_PCI_IO_PROTOCOL *pci;UINTN seg,bus,dev,fun;BOOLEAN enabled;} GU_BRIDGE;
 typedef struct {
   EFI_BOOT_SERVICES *bs;
   EFI_PCI_IO_PROTOCOL *pci;
@@ -94,6 +97,9 @@ typedef struct {
   /* Containment may run at TPL_NOTIFY. Capture diagnostics without file IO;
      preserve first errors even if a later containment retry succeeds. */
   EFI_STATUS master_attribute_status, master_hardware_status;
+  GU_BRIDGE bridges[GU_MAX_BRIDGES];
+  UINTN bridge_count;
+  EFI_STATUS bridge_status;
   UINT64 master_last_attributes;
   UINT16 master_last_command;
   UINT32 flrs, mmio_writes, dma_count;
@@ -125,6 +131,7 @@ EFI_STATUS GuRestorePci(VOID);
 EFI_STATUS GuFlr(VOID);
 EFI_STATUS GuClearMaster(VOID);
 EFI_STATUS GuEnableMaster(VOID);
+EFI_STATUS GuFindBridges(VOID);
 EFI_STATUS GuConfigRead(EFI_PCI_IO_PROTOCOL_WIDTH Width, UINT32 Offset, VOID *Value);
 EFI_STATUS GuConfigWrite(EFI_PCI_IO_PROTOCOL_WIDTH Width, UINT32 Offset, VOID *Value);
 VOID GuStarted(VOID);

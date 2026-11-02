@@ -19,9 +19,10 @@
 #include "fake_efi_graph.h"
 
 /* ---- stubs for boot_io.c / profile.c ---- */
-static BOOLEAN log_open,verbose,cold_result;
+static BOOLEAN log_open,verbose,cold_result,marker;
 static int silenced,silence_calls,unsilence_calls,cold_calls,cold_fail_on_call;
 BOOLEAN GuBootLogOpen(VOID){return log_open;}
+BOOLEAN GuBootMarker(const CHAR16 *name){static const CHAR16 want[]=L"\\GPU4090-ASSETS\\no-reconnect.txt";return marker&&!memcmp(name,want,sizeof(want));}
 VOID GuBootSilence(VOID){silenced=1;silence_calls++;trace_ev(EV_SILENCE);}
 VOID GuBootUnsilence(VOID){silenced=0;unsilence_calls++;trace_ev(EV_UNSILENCE);}
 VOID GuLog(const char *f,...){
@@ -46,7 +47,7 @@ static void gu_setup(void){
 static void begin(const char *name){
   Name=name;Scenarios++;
   fg_defaults();pc_init();fg_build();memset(&Plan,0,sizeof(Plan));
-  log_open=TRUE;silenced=0;silence_calls=unsilence_calls=0;cold_calls=0;cold_fail_on_call=0;cold_result=TRUE;
+  log_open=TRUE;marker=FALSE;silenced=0;silence_calls=unsilence_calls=0;cold_calls=0;cold_fail_on_call=0;cold_result=TRUE;
   gu_setup();
 }
 /* Change the topology after begin() (config switches in Fg.cfg). */
@@ -578,23 +579,151 @@ static void s_reconnect_no_gop(void){
   { BOOLEAN gop=TRUE;
     CHECK(GuRelRecover(&gop)==EFI_SUCCESS&&!gop);
     CHECK(Fg.driver_bound&&gop_under_gpu()==0&&silenced&&unsilence_calls==0&&!Gu.owned);
-    CHECK(!GuRelReadyForWindows(FALSE)); }
+    CHECK(GuRelReadyForWindows(FALSE)); }
   begin("Finish: ConnectController succeeds but no GOP returns");
   Fg.connect_creates_children=FALSE;
   CHECK(pre()==EFI_SUCCESS&&GuRelRelease()==EFI_SUCCESS);
   GuStarted();GuQuiesced();Gu.flrs=1;regs_unlocked();
   { BOOLEAN gop=TRUE;
     CHECK(GuRelFinish(&gop)==EFI_SUCCESS&&!gop);
-    CHECK(silenced&&unsilence_calls==0&&!GuRelReadyForWindows(TRUE)); }
+    CHECK(silenced&&unsilence_calls==0&&GuRelReadyForWindows(TRUE)); }
   begin("Recover: ConnectController returns an error");
   Fg.connect_status=EFI_DEVICE_ERROR;
   CHECK(pre()==EFI_SUCCESS&&GuRelRelease()==EFI_SUCCESS);
   { BOOLEAN gop=TRUE;
-    CHECK(GuRelRecover(&gop)==EFI_DEVICE_ERROR&&!gop&&!Gu.owned&&Fg.connect_calls==1&&!Fg.driver_bound&&silenced); }
+    CHECK(GuRelRecover(&gop)==EFI_SUCCESS&&!gop&&!Gu.owned&&Fg.connect_calls==1&&!Fg.driver_bound&&silenced);
+    CHECK(GuRelReadyForWindows(FALSE)); }
   begin("Recover closes the claim before reconnecting (the driver cannot start under the exclusive open)");
   CHECK(pre()==EFI_SUCCESS&&GuRelRelease()==EFI_SUCCESS);
   { BOOLEAN gop=FALSE;
     CHECK(GuRelRecover(&gop)==EFI_SUCCESS&&gop&&Fg.close_calls==1&&Fg.driver_bound); }
+}
+/* ---- Windows starts its own console: a display that does not come back after a verified unlock is not a stop ---- */
+static void finish_state(void){GuStarted();GuQuiesced();Gu.flrs=1;regs_unlocked();}
+static void s_display_not_back(void){
+  begin("Finish: ConnectController returns an error");
+  Fg.connect_status=EFI_DEVICE_ERROR;
+  CHECK(pre()==EFI_SUCCESS&&GuRelRelease()==EFI_SUCCESS);finish_state();
+  { BOOLEAN gop=TRUE;
+    CHECK(GuRelFinish(&gop)==EFI_SUCCESS&&!gop&&Fg.connect_calls==1&&!Gu.owned&&!claim_held()&&!Fg.driver_bound&&silenced&&unsilence_calls==0);
+    CHECK(GuRelReadyForWindows(TRUE)&&!GuRelReadyForWindows(FALSE)&&!Gu.fault);
+    /* the final gate on the unlocked state still holds */
+    reg_set(0x823820,5);CHECK(!GuRelReadyForWindows(TRUE));regs_unlocked();
+    reg_set(0x823804,0xffffff8f);CHECK(!GuRelReadyForWindows(TRUE));regs_unlocked();
+    cfg_set(6,cfg_get(6)^1U);CHECK(!GuRelReadyForWindows(TRUE)); }
+  begin("Finish: the console was replaced while reconnecting: not a stop either");
+  CHECK(pre()==EFI_SUCCESS&&GuRelRelease()==EFI_SUCCESS);finish_state();
+  { BOOLEAN gop=FALSE;CHECK(GuRelFinish(&gop)==EFI_SUCCESS&&gop);FgSt.ConOut=&FgOutOther;CHECK(GuRelReadyForWindows(TRUE)); }
+  begin("Finish: the selectors are lost during the reconnect: still fatal");
+  CHECK(pre()==EFI_SUCCESS&&GuRelRelease()==EFI_SUCCESS);finish_state();
+  { BOOLEAN gop=FALSE;CHECK(GuRelFinish(&gop)==EFI_SUCCESS);reg_set(0x82381c,0xffffffffU);CHECK(!GuRelReadyForWindows(TRUE)); }
+  begin("no-reconnect.txt, Finish: the driver stays off, the claim is closed, Windows may start");
+  marker=TRUE;
+  CHECK(pre()==EFI_SUCCESS&&GuRelRelease()==EFI_SUCCESS);finish_state();
+  { BOOLEAN gop=TRUE;
+    CHECK(GuRelFinish(&gop)==EFI_SUCCESS&&!gop&&Fg.connect_calls==0&&Fg.close_calls==1&&!Gu.owned&&!claim_held()&&!Fg.driver_bound&&silenced);
+    CHECK(GuRelReadyForWindows(TRUE)); }
+  begin("no-reconnect.txt, Recover: nothing written, stock Windows without the driver");
+  marker=TRUE;
+  CHECK(pre()==EFI_SUCCESS&&GuRelRelease()==EFI_SUCCESS);
+  { BOOLEAN gop=TRUE;CHECK(GuRelRecover(&gop)==EFI_SUCCESS&&!gop&&Fg.connect_calls==0&&!Gu.owned&&GuRelReadyForWindows(FALSE)&&no_gpu_writes()); }
+  begin("no-reconnect.txt with no driver bound: nothing was stopped, nothing is lost");
+  marker=TRUE;Fg.cfg.driver=0;Fg.cfg.nchild=0;rebuild();
+  CHECK(pre()==EFI_SUCCESS&&GuRelRelease()==EFI_SUCCESS);
+  { BOOLEAN gop=FALSE;CHECK(GuRelRecover(&gop)==EFI_SUCCESS&&gop&&Fg.connect_calls==0); }
+  begin("no marker on the volume: the driver comes back");
+  CHECK(pre()==EFI_SUCCESS&&GuRelRelease()==EFI_SUCCESS);finish_state();
+  { BOOLEAN gop=FALSE;CHECK(GuRelFinish(&gop)==EFI_SUCCESS&&gop&&Fg.connect_calls==1&&Fg.conn_recursive); }
+}
+/* A firmware console splitter's GOP has no device path and stays through the release; a recursive reconnect
+   would rebuild the console stack over it, which resets some AMI boards. */
+static void s_pathless_gop(void){
+  for(int fb=0;fb<2;fb++){
+    begin(fb?"a GOP with a framebuffer and no device path: unlock goes on, vendor driver only":"a blt-only GOP with no device path: unlock goes on, vendor driver only");
+    { int i=fg_free_slot();memset(&Fg.h[i],0,sizeof(Fg.h[i]));fg_gop_data(5,fb?0xe8000000ULL:0,fb?0x870000:0);fg_add_proto(i,&G_GOP,&FgGop[5]); }
+    CHECK(pre()==EFI_SUCCESS&&Plan.owner.child_count==1);
+    CHECK(GuRelRelease()==EFI_SUCCESS&&GuRelReleased()&&gop_under_gpu()==0);
+    finish_state();
+    { BOOLEAN gop=FALSE;
+      CHECK(GuRelFinish(&gop)==EFI_SUCCESS&&gop&&Fg.connect_calls==1&&!Fg.conn_recursive&&Fg.conn_drv[0]==H(H_NV)&&gop_under_gpu()==1);
+      CHECK(GuRelReadyForWindows(TRUE)); }
+  }
+  begin("Recover: vendor driver only as well");
+  { int i=fg_free_slot();memset(&Fg.h[i],0,sizeof(Fg.h[i]));fg_gop_data(5,0xe8000000ULL,0x870000);fg_add_proto(i,&G_GOP,&FgGop[5]); }
+  CHECK(pre()==EFI_SUCCESS&&GuRelRelease()==EFI_SUCCESS);
+  { BOOLEAN gop=FALSE;CHECK(GuRelRecover(&gop)==EFI_SUCCESS&&gop&&!Fg.conn_recursive&&GuRelReadyForWindows(FALSE)); }
+}
+/* ---- bus master on the PCI bridges above the GPU: without it the Booter's first DMA read dies at the bridge ---- */
+static void arm(void){CHECK(GuLatchEntrySelectors(0x15732127,5));Gu.armed=TRUE;Gu.display_ok=TRUE;}
+static void released_and_armed(void){CHECK(pre()==EFI_SUCCESS&&GuRelRelease()==EFI_SUCCESS);arm();}
+static void switch_path(void){
+  /* root port -> switch upstream -> switch downstream -> GPU on bus 3; a sibling and another segment's twin off the path */
+  fn_init(FN_ROOT,0,0,1,1,1,1,5,3);
+  fn_init(FN_EXTRA,0,1,0,0,1,2,5,3);fg_fn_add(FN_EXTRA);
+  fn_init(FN_EXTRA+1,0,2,3,0,1,3,3,7);fg_fn_add(FN_EXTRA+1);
+  fn_init(FN_EXTRA+2,0,2,4,0,1,4,4,3);fg_fn_add(FN_EXTRA+2);
+  fn_init(FN_EXTRA+3,1,0,1,1,1,1,5,3);fg_fn_add(FN_EXTRA+3);
+  Pc.bus=3;Gu.bus=3;
+}
+static void s_bridges(void){
+  begin("bridge without bus master: preflight only reads, enabled before the GPU, restored after it");
+  fn_cmd_set(FN_ROOT,3);
+  CHECK(pre()==EFI_SUCCESS&&Gu.bridge_count==1&&fn_cmd(FN_ROOT)==3&&FgFn[FN_ROOT].writes==0);
+  CHECK(GuRelRelease()==EFI_SUCCESS&&FgFn[FN_ROOT].writes==0);arm();
+  CHECK(GuEnableMaster()==EFI_SUCCESS&&fn_cmd(FN_ROOT)==7&&(cmd()&4)&&Pc.bm_enables==1&&FgFn[FN_ROOT].writes==1);
+  CHECK(GuClearMaster()==EFI_SUCCESS&&fn_cmd(FN_ROOT)==3&&!(cmd()&4)&&FgFn[FN_ROOT].writes==2&&!Gu.fault&&Gu.bridge_status==EFI_SUCCESS);
+  CHECK(GuClearMaster()==EFI_SUCCESS&&FgFn[FN_ROOT].writes==2); /* restored once */
+  CHECK(FgFn[FN_IGPU].writes==0);
+  begin("bridge that already has bus master: never written, left as the firmware had it");
+  released_and_armed();
+  CHECK(Gu.bridge_count==1&&GuEnableMaster()==EFI_SUCCESS&&GuClearMaster()==EFI_SUCCESS&&fn_cmd(FN_ROOT)==7&&FgFn[FN_ROOT].writes==0);
+  begin("every bridge on the path, and only those");
+  switch_path();
+  CHECK(pre()==EFI_SUCCESS&&Gu.bridge_count==3);
+  CHECK(FgFn[FN_ROOT].writes==0&&FgFn[FN_EXTRA].writes==0&&FgFn[FN_EXTRA+1].writes==0);
+  CHECK(GuRelRelease()==EFI_SUCCESS);arm();
+  CHECK(GuEnableMaster()==EFI_SUCCESS);
+  CHECK(fn_cmd(FN_ROOT)==7&&fn_cmd(FN_EXTRA)==7&&fn_cmd(FN_EXTRA+1)==7);
+  CHECK(FgFn[FN_EXTRA+1].writes==0&&FgFn[FN_EXTRA+2].writes==0&&FgFn[FN_EXTRA+3].writes==0&&FgFn[FN_IGPU].writes==0);
+  CHECK(GuClearMaster()==EFI_SUCCESS);
+  CHECK(fn_cmd(FN_ROOT)==3&&fn_cmd(FN_EXTRA)==3&&fn_cmd(FN_EXTRA+1)==7&&fn_cmd(FN_EXTRA+2)==3&&fn_cmd(FN_EXTRA+3)==3);
+  begin("no bridge covers the GPU's bus: nothing to do");
+  Pc.bus=0x41;Gu.bus=0x41;
+  released_and_armed();
+  CHECK(Gu.bridge_count==0&&GuEnableMaster()==EFI_SUCCESS&&GuClearMaster()==EFI_SUCCESS&&FgFn[FN_ROOT].writes==0);
+  begin("a function that cannot be read is not a bridge on the path");
+  fn_init(FN_EXTRA,0,0,2,0,1,1,1,3);FgFn[FN_EXTRA].read_fail=TRUE;fg_fn_add(FN_EXTRA);
+  CHECK(pre()==EFI_SUCCESS&&Gu.bridge_count==1);
+  begin("refuse before any release: the PCI handles cannot be listed");
+  Fg.locate_pci_status=EFI_OUT_OF_RESOURCES;
+  refused_clean(pre(),EFI_OUT_OF_RESOURCES);
+  begin("refuse before any release: more bridges above the GPU than the app tracks");
+  for(int k=FN_EXTRA;k<FN_EXTRA+(int)GU_MAX_BRIDGES;k++){fn_init(k,0,0,k,0,1,1,1,7);fg_fn_add(k);}
+  refused_clean(pre(),EFI_UNSUPPORTED);
+}
+static void s_bridge_failures(void){
+  begin("the bridge write does not stick: the GPU's bus master is never enabled");
+  fn_cmd_set(FN_ROOT,3);FgFn[FN_ROOT].stuck=TRUE;released_and_armed();
+  CHECK(EFI_ERROR(GuEnableMaster())&&Gu.fault&&Pc.bm_enables==0&&!(cmd()&4)&&!Gu.master_attributes_pending);
+  begin("the bridge write fails: same");
+  fn_cmd_set(FN_ROOT,3);FgFn[FN_ROOT].write_fail=TRUE;released_and_armed();
+  CHECK(GuEnableMaster()==EFI_DEVICE_ERROR&&Gu.fault&&Pc.bm_enables==0&&!(cmd()&4));
+  begin("the bridge cannot be read any more: same");
+  fn_cmd_set(FN_ROOT,3);released_and_armed();FgFn[FN_ROOT].read_fail=TRUE;
+  CHECK(EFI_ERROR(GuEnableMaster())&&Gu.fault&&Pc.bm_enables==0&&FgFn[FN_ROOT].writes==0);
+  begin("one bridge fails after another was enabled: containment restores the enabled one");
+  switch_path();fn_cmd_set(FN_EXTRA+1,3);FgFn[FN_EXTRA+1].write_fail=TRUE;released_and_armed();
+  CHECK(GuEnableMaster()==EFI_DEVICE_ERROR&&Gu.fault&&Pc.bm_enables==0);
+  CHECK(fn_cmd(FN_ROOT)==7&&fn_cmd(FN_EXTRA)==7);
+  CHECK(GuClearMaster()==EFI_SUCCESS&&fn_cmd(FN_ROOT)==3&&fn_cmd(FN_EXTRA)==3&&!(cmd()&4));
+  begin("restoring a bridge fails: recorded, not a stop (the GPU's bus master is off and Windows owns the bridge next)");
+  fn_cmd_set(FN_ROOT,3);released_and_armed();
+  CHECK(GuEnableMaster()==EFI_SUCCESS);FgFn[FN_ROOT].write_fail=TRUE;
+  CHECK(GuClearMaster()==EFI_SUCCESS&&!Gu.fault&&!Gu.retained&&!(cmd()&4)&&Gu.bridge_status==EFI_DEVICE_ERROR);
+  begin("the GPU's bus master cannot be cleared: the bridges stay as they are");
+  fn_cmd_set(FN_ROOT,3);released_and_armed();
+  CHECK(GuEnableMaster()==EFI_SUCCESS);cfg_set(0,0xffffffffU);
+  CHECK(EFI_ERROR(GuClearMaster())&&Gu.fault&&fn_cmd(FN_ROOT)==7);
 }
 static void s_recover_refused(void){
   for(int v=0;v<6;v++){
@@ -655,7 +784,7 @@ int main(int argc,char **argv){
   s_bme_no_driver();s_bme_cached_only();s_bme_failures();s_bme_driver_reconnect();
   s_no_driver();s_two_children();s_dark_outputs();s_any_slot();s_other_gop(1);s_other_gop(2);s_volatile_status();s_released_check();
   s_refuse_preflight();s_release_preconditions();s_changed_before_release();
-  s_disconnect_failures();s_drift_and_decode();s_reconnect_no_gop();s_recover_refused();s_finish_preconditions();s_ready_preconditions();
+  s_disconnect_failures();s_drift_and_decode();s_reconnect_no_gop();s_display_not_back();s_pathless_gop();s_bridges();s_bridge_failures();s_recover_refused();s_finish_preconditions();s_ready_preconditions();
   printf("release host tests: %u scenarios, %u checks PASS (fake UEFI core on the surveyed topology; no GPU write counted)\n",Scenarios,Checks);
   return 0;
 }

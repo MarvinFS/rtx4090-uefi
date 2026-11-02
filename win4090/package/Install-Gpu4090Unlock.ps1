@@ -24,6 +24,9 @@
   Leave Windows Fast Startup as it is. By default the installer turns it off (HiberbootEnabled=0), because a Fast Startup
   "shut down" hibernates the kernel session and the card may come up without the unlock. The old value goes into the
   install record, and Uninstall puts it back.
+.PARAMETER NoReconnect
+  Leave the firmware's display driver off after the unlock (no-reconnect.txt next to the firmware files), for boards that
+  hang or reset while the app reconnects it. The screen stays dark until Windows brings up its own console.
 .EXAMPLE
   .\Install-Gpu4090Unlock.ps1                 # inspect and show the plan
   .\Install-Gpu4090Unlock.ps1 -Apply          # do it
@@ -36,6 +39,7 @@ param(
   [string]$VolumeLetter,
   [int]$NewPartitionMB = 0,
   [switch]$KeepFastStartup,
+  [switch]$NoReconnect,
   [switch]$Apply
 )
 $ErrorActionPreference = 'Stop'
@@ -199,6 +203,10 @@ try {
     foreach ($f in $pending) {   # read back what the firmware will read
       if ((Get-FileHash -LiteralPath $f.Dest -Algorithm SHA256).Hash.ToLower() -ne $f.Hash) { throw "Copy verification failed: $($f.Dest)" }
     }
+  }
+  if ($NoReconnect) {
+    Step "create $drive\GPU4090-ASSETS\no-reconnect.txt: the firmware's display driver stays off after the unlock"
+    if ($Apply) { New-Item -ItemType File -Force "$drive\GPU4090-ASSETS\no-reconnect.txt" | Out-Null }
   }
 
   # --- 7. Firmware boot entry in front of Windows Boot Manager --------------------------------------

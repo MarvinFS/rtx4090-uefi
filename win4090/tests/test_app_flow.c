@@ -5,8 +5,10 @@
  * config of the development machine, taken from the firmware survey). Each scenario records the
  * exact call order as a trace and asserts it, plus the failure policy:
  *   before any release         -> log why, 3 s note, stock Windows
- *   released, nothing written  -> put the driver back, verify, stock Windows (else halt)
+ *   released, nothing written  -> put the driver back, verify, stock Windows (else halt);
+ *                                 a display that did not come back is not a reason to halt
  *   any GPU write              -> containment and halt, Windows is never started
+ *   verified unlock, no display -> Windows, which starts its own console
  *   a returned Windows image after an unlock -> halt, never a second attempt. */
 #include "fake_efi_fs.h"
 #include "../app.c"
@@ -90,8 +92,8 @@ static const SC Scs[]={
   .exp={PRE "rel " RECOVERED,PRE "rel " RECOVERED,PRE STOCK,PRE "rel " RECOVERED}},
  {.name="release failed and the display cannot be recovered: halt",.choice=1,.rel_s=EFI_DEVICE_ERROR,.rel_mutates=1,.recover_s=EFI_DEVICE_ERROR,
   .exp={PRE "rel recover close halt ",PRE "rel recover close halt ",PRE STOCK,PRE "rel recover close halt "}},
- {.name="release failed, recovery reports no GOP: halt",.choice=1,.rel_s=EFI_DEVICE_ERROR,.rel_mutates=1,.recover_nogop=1,
-  .exp={PRE "rel recover close halt ",PRE "rel recover close halt ",PRE STOCK,PRE "rel recover close halt "}},
+ {.name="release failed, the display does not come back: stock Windows, which starts its own console",.choice=1,.rel_s=EFI_DEVICE_ERROR,.rel_mutates=1,.recover_nogop=1,
+  .exp={PRE "rel " RECOVERED,PRE "rel " RECOVERED,PRE STOCK,PRE "rel " RECOVERED}},
  {.name="release failed, display back but final check false: halt",.choice=1,.rel_s=EFI_DEVICE_ERROR,.rel_mutates=1,.ready0_bad=1,
   .exp={PRE "rel recover close ready0 close halt ",PRE "rel recover close ready0 close halt ",PRE STOCK,PRE "rel recover close ready0 close halt "}},
  {.name="transaction: shared assets fail to load (no write)",.choice=1,.load_rc=-5,
@@ -106,18 +108,18 @@ static const SC Scs[]={
   .exp={PRE "rel load tx free clear clear close halt ",PRE "rel load tx free clear clear close halt ",PRE STOCK,NULL}},
  {.name="transaction ok but not safe to return: halt",.choice=1,.tx_write=1,.unsafe=1,
   .exp={PRE "rel load tx free clear clear close halt ",PRE "rel load tx free clear clear close halt ",PRE STOCK,NULL}},
- {.name="reconnect fails after a successful transaction: halt",.choice=1,.tx_write=1,.fin_s=EFI_DEVICE_ERROR,
+ {.name="unlocked state unreadable or changed around the reconnect: halt",.choice=1,.tx_write=1,.fin_s=EFI_DEVICE_ERROR,
   .exp={PRE "rel load tx free clear fin clear close halt ",PRE "rel load tx free clear fin clear close halt ",PRE STOCK,NULL}},
- {.name="GOP does not come back after a successful transaction: halt",.choice=1,.tx_write=1,.fin_nogop=1,
-  .exp={PRE "rel load tx free clear fin clear close halt ",PRE "rel load tx free clear fin clear close halt ",PRE STOCK,NULL}},
+ {.name="GOP does not come back after a successful transaction: Windows, which starts its own console",.choice=1,.tx_write=1,.fin_nogop=1,
+  .exp={PRE OKTX,PRE OKTX,PRE STOCK,NULL}},
  {.name="log close fails after the transaction: halt",.choice=1,.tx_write=1,.close_fail_at=1,
   .exp={PRE "rel load tx free clear fin close clear close halt ",PRE "rel load tx free clear fin close clear close halt ",PRE STOCK,NULL}},
  {.name="final verification false after the transaction: halt",.choice=1,.tx_write=1,.ready1_bad=1,
   .exp={PRE "rel load tx free clear fin close ready1 clear close halt ",PRE "rel load tx free clear fin close ready1 clear close halt ",PRE STOCK,NULL}},
  {.name="release test: recovery fails (retried once from the failure handler, then halt)",.choice=1,.recover_s=EFI_DEVICE_ERROR,
   .exp={NULL,NULL,PRE STOCK,PRE "rel recover recover close halt "}},
- {.name="release test: recovery without GOP",.choice=1,.recover_nogop=1,
-  .exp={NULL,NULL,PRE STOCK,PRE "rel recover recover close halt "}},
+ {.name="release test: recovery without GOP is reported, then stock Windows",.choice=1,.recover_nogop=1,
+  .exp={NULL,NULL,PRE STOCK,PRE "rel recover recover close ready0 close start unload "}},
  {.name="release test: final check false",.choice=1,.ready0_bad=1,
   .exp={NULL,NULL,PRE STOCK,PRE "rel recover close ready0 recover close ready0 close halt "}},
  {.name="release test: log close fails",.choice=1,.close_fail_at=1,

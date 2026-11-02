@@ -10,10 +10,10 @@ RTX 4070 Ti / Z490 machine was removed; see CHANGES.md. Upstream credits and lic
 | File | Role |
 |---|---|
 | `app.c` | flow: log, Secure Boot, stage Windows, discover the single 10de:2684, assets, cold-state check, display preflight, 3 s countdown / Esc menu, release, transaction, reconnect, Windows |
-| `release.c` | display-driver handoff for any firmware: one `DisconnectController` of whatever holds the GPU's PciIo, exclusive claim, restore only cleared IO/MEM decode, `ConnectController` back. No-driver and no-display cards are valid |
+| `release.c` | display-driver handoff for any firmware: one `DisconnectController` of whatever holds the GPU's PciIo, exclusive claim, restore only cleared IO/MEM decode, `ConnectController` back (non-recursive beside a console splitter, skipped with `no-reconnect.txt`, and not required for Windows to start). No-driver and no-display cards are valid |
 | `boot_io.c` | home volume (wherever the image runs), log ring, assets, Windows boot manager discovery (BootOrder entry, else the only volume with bootmgfw.efi), countdown and menu |
 | `profile.c` | admission: NVIDIA 610.43.03 asset SHA-256 pins, PCI ID and capability chain, FWSEC parsed from the card's own VBIOS, the Linux module's cold-state gate |
-| `port.c`, `compat.c`, `checks.c` | platform layer: fault latch, DMA retention, BME / FLR / config gates, one-shot selector latch |
+| `port.c`, `compat.c`, `checks.c` | platform layer: fault latch, DMA retention, BME (GPU and upstream bridges) / FLR / config gates, one-shot selector latch |
 | `vendor/` | the Linux transaction core (prep, layout, vbios, gfw) |
 
 ## Build (no hardware access)

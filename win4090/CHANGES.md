@@ -41,3 +41,26 @@ Retarget to the GeForce RTX 4090 (AD102, 10de:2684) as a board-independent modul
   that descends from the card, and the preflight log now says for each child whether it is a screen.
 - New `tests/test_release.c` scenarios cover a second output with no GOP, no GOP and no path, a blt-only GOP with and
   without a framebuffer address, and a GOP without a mode, through release, recovery and the post-transaction path.
+
+## Other boards: upstream bridges and the display reconnect (2026-11-02)
+
+Both changes follow findings from [physicsdolphin/nv-uefi-unlocker](https://github.com/physicsdolphin/nv-uefi-unlocker)
+(GPL-2.0): its `docs/bridge-bme-root-cause.md` and its reconnect handling in `loader/src/tx_detach.rs`. The code here is
+written for this app. Neither change has run on a board that needs it; `tests/test_release.c` simulates those boards.
+
+- Bus master on the PCI bridges above the GPU. The firmware's PciIo does not pass bus master on to upstream bridges, and
+  field logs from that project show desktop boards with it off, where the Booter stops with status 0x89.
+  `GuFindBridges` (`port.c`, called from the display preflight) records and logs the bridges whose bus range holds the
+  GPU, without writing. `GuEnableMaster` sets the bit where it is off and reads it back; `GuClearMaster` clears what it
+  set. A bridge that cannot be restored is logged as `bridge_restore=` and is not a stop.
+- The display driver is a convenience after the transaction, because Windows starts its own console. A driver that does
+  not come back, or a `ConnectController` error, now leads to Windows instead of a halt, after the final check on the
+  card (selectors, PLM, READOUT_1, identity, command register, BARs). The same goes for the stock start when nothing was
+  written. Lost or changed selectors and config drift still stop.
+- A GOP without a device path, such as a firmware console splitter's, no longer refuses the preflight. With one present
+  the driver is connected non-recursively, because a recursive connect rebuilds the console over it and resets some AMI
+  boards.
+- `\GPU4090-ASSETS\no-reconnect.txt` (`Install-Gpu4090Unlock.ps1 -NoReconnect`) skips the connect, for boards that hang
+  in that call. `ConnectController: begin` is logged before the call, so a hang leaves it as the last line.
+- `benchmark.py` gains a `tf32_fp32` mode (`CUBLAS_COMPUTE_32F_FAST_TF32`). Results from earlier versions fail
+  `compare.py`'s script hash and mode list checks, so measure before and after with the same version.

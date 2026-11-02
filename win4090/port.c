@@ -165,6 +165,61 @@ EFI_STATUS GuConfigWrite(EFI_PCI_IO_PROTOCOL_WIDTH W, UINT32 O, VOID *V) {
 VOID GuStall(UINTN Microseconds) {
   Gu.bs->Stall(Microseconds);Gu.ticks+=Microseconds;
 }
+/* The firmware's PciIo does not pass bus master on to upstream bridges, and desktop firmware often leaves it off
+   on the bridge above a card it only drives through MMIO. The Booter's first DMA read then ends at the bridge and
+   the Booter stops with status 0x89. Read-only: records the bridges whose bus range holds the GPU. */
+EFI_STATUS GuFindBridges(VOID) {
+  static EFI_GUID PciGuid=EFI_PCI_IO_PROTOCOL_GUID;
+  EFI_HANDLE *h=NULL;UINTN count=0;
+  Gu.bridge_count=0;
+  if(!Gu.bs->LocateHandleBuffer||!Gu.bs->HandleProtocol)return EFI_UNSUPPORTED;
+  EFI_STATUS s=Gu.bs->LocateHandleBuffer(ByProtocol,&PciGuid,NULL,&count,&h);
+  if(s==EFI_SUCCESS&&(!h||!count||count>1024))s=EFI_UNSUPPORTED;
+  for(UINTN i=0;s==EFI_SUCCESS&&i<count;i++) {
+    EFI_PCI_IO_PROTOCOL *p=NULL;UINT32 header=0,buses=0;UINT16 command=0xffff;UINTN seg,bus,dev,fun;
+    if(Gu.bs->HandleProtocol(h[i],&PciGuid,(VOID **)&p)!=EFI_SUCCESS||!p||!p->Pci.Read||!p->Pci.Write||!p->GetLocation)continue;
+    if(p->GetLocation(p,&seg,&bus,&dev,&fun)!=EFI_SUCCESS||seg!=Gu.seg)continue;
+    if(p->Pci.Read(p,EfiPciIoWidthUint32,0x0c,1,&header)!=EFI_SUCCESS||((header>>16)&0x7f)!=1)continue;
+    if(p->Pci.Read(p,EfiPciIoWidthUint32,0x18,1,&buses)!=EFI_SUCCESS||((buses>>8)&0xff)>Gu.bus||((buses>>16)&0xff)<Gu.bus)continue;
+    if(p->Pci.Read(p,EfiPciIoWidthUint16,4,1,&command)!=EFI_SUCCESS||command==0xffff)continue;
+    if(Gu.bridge_count>=GU_MAX_BRIDGES){s=EFI_UNSUPPORTED;break;}
+    GU_BRIDGE *b=&Gu.bridges[Gu.bridge_count++];
+    b->pci=p;b->seg=seg;b->bus=bus;b->dev=dev;b->fun=fun;
+    GuLog("upstream bridge %zu:%zu:%zu.%zu command=%#x\n",seg,bus,dev,fun,command);
+  }
+  if(h)Gu.bs->FreePool(h);
+  return s;
+}
+/* Sets bus master where it is off and reads it back. Only what this sets is cleared again. */
+static EFI_STATUS BridgesEnable(VOID) {
+  for(UINTN i=0;i<Gu.bridge_count;i++) {
+    GU_BRIDGE *b=&Gu.bridges[i];UINT16 before=0xffff,after=0xffff;
+    EFI_STATUS s=b->pci->Pci.Read(b->pci,EfiPciIoWidthUint16,4,1,&before);
+    if(EFI_ERROR(s))return s;
+    if(before==0xffff)return EFI_DEVICE_ERROR;
+    if(before&4)continue;
+    after=before|4;
+    b->enabled=TRUE; /* before the call: an error may follow a hardware change */
+    s=b->pci->Pci.Write(b->pci,EfiPciIoWidthUint16,4,1,&after);
+    if(!EFI_ERROR(s))s=b->pci->Pci.Read(b->pci,EfiPciIoWidthUint16,4,1,&after);
+    GuLog("bridge %zu:%zu:%zu.%zu bus master: command %#x -> %#x status=%#llx\n",b->seg,b->bus,b->dev,b->fun,before,after,(unsigned long long)s);
+    if(EFI_ERROR(s))return s;
+    if(!(after&4))return EFI_DEVICE_ERROR;
+  }
+  return EFI_SUCCESS;
+}
+/* Runs inside containment, so no logging: the first error goes to Gu.bridge_status for the app to log. It is not a
+   stop: the GPU's bus master is already off, and Windows sets up its bridges itself. */
+static VOID BridgesRestore(VOID) {
+  for(UINTN i=0;i<Gu.bridge_count;i++) {
+    GU_BRIDGE *b=&Gu.bridges[i];UINT16 command=0xffff;
+    if(!b->enabled)continue;
+    b->enabled=FALSE;
+    EFI_STATUS s=b->pci->Pci.Read(b->pci,EfiPciIoWidthUint16,4,1,&command);
+    if(!EFI_ERROR(s)){command&=(UINT16)~4U;s=b->pci->Pci.Write(b->pci,EfiPciIoWidthUint16,4,1,&command);}
+    if(EFI_ERROR(s)&&!EFI_ERROR(Gu.bridge_status))Gu.bridge_status=s;
+  }
+}
 EFI_STATUS GuEnableMaster(VOID) {
   UINT32 Id=0;UINT16 Command=0xffff,Now=0xffff;
   UINT64 Supported=0,Before=0,After=0,Decode;
@@ -183,6 +238,8 @@ EFI_STATUS GuEnableMaster(VOID) {
   Decode=EFI_PCI_IO_ATTRIBUTE_MEMORY;
   if(EFI_ERROR(Status) || (Before&EFI_PCI_IO_ATTRIBUTE_BUS_MASTER) ||
      (Before&EFI_PCI_IO_ATTRIBUTE_MEMORY)!=Decode)goto fail;
+  Status=BridgesEnable();
+  if(EFI_ERROR(Status))goto fail;
   GuLog("Bus Master enable intent: command=%#x attributes=%#llx\n",
     Command,(unsigned long long)Before);
   if(Gu.fault){Status=EFI_DEVICE_ERROR;goto fail;}
@@ -248,6 +305,7 @@ EFI_STATUS GuClearMaster(VOID) {
   /* Do not silently repair unrelated bits changed by the bus driver's API. */
   if(Gu.master_attributes_pending && Now!=Gu.master_original_command)goto fail;
   Gu.master_last_command=Now;
+  BridgesRestore();
   if(EFI_ERROR(AttributeStatus)) {
     Gu.fault=TRUE;Gu.retained=TRUE;return AttributeStatus;
   }

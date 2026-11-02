@@ -7,6 +7,8 @@ typedef enum {GU_CHOICE_UNLOCK=1,GU_CHOICE_WINDOWS} GU_CHOICE;
    outside the app's own two directories is ever written. */
 EFI_STATUS GuBootOpen(EFI_HANDLE,EFI_SYSTEM_TABLE *);
 EFI_STATUS GuBootLoadAssets(VOID);
+/* TRUE if this file exists on the home volume. */
+BOOLEAN GuBootMarker(const CHAR16 *Name);
 /* Finds the Windows boot manager at run time (the firmware's own "Windows Boot Manager"
    boot entry first, else the only volume holding \EFI\Microsoft\Boot\bootmgfw.efi),
    reads it, and LoadImages it. Read-only; content is logged, never pinned. */

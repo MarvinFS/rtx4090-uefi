@@ -9,3 +9,5 @@ En-têtes TianoCore EDK II, commit `c1415771ac592ad8509351c46cd3cda4f38d7d52`, B
 Les fichiers firmware NVIDIA et le payload généré restent des entrées externes aux tests, avec leurs propres conditions. Ce répertoire ne les contient pas. Les hashes et formats décrits ne représentent pas une autorisation de redistribution des binaires.
 
 `release.c` adapts the display-ownership sequence of TOTORONG's [AD103_win_unlocker](https://huggingface.co/TOTORONG/AD103_win_unlocker) (revision `51df9c17ec89eb8486df52cc9079dde4bd1f9974`, `ownership.c` and `handoff.inc`), GPL-2.0-only.
+
+The upstream bridge handling in `port.c` and the non-recursive and skipped display reconnect in `release.c` follow findings from [physicsdolphin/nv-uefi-unlocker](https://github.com/physicsdolphin/nv-uefi-unlocker) (commit `182c5ba`), GPL-2.0. The code is written for this app; see `CHANGES.md`.

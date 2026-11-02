@@ -148,6 +148,11 @@ static EFI_STATUS ReadFile(EFI_FILE_PROTOCOL *root,const CHAR16 *name,UINTN min,
   EFI_STATUS closed=f->Close(f);if(s==EFI_SUCCESS)s=closed;
   if(s!=EFI_SUCCESS){GuFree(p);return s;}*data=p;*size=expected;return EFI_SUCCESS;
 }
+BOOLEAN GuBootMarker(const CHAR16 *name) {
+  EFI_FILE_PROTOCOL *f=NULL;
+  if(!Root||Root->Open(Root,&f,(CHAR16 *)name,EFI_FILE_MODE_READ,0)!=EFI_SUCCESS||!f)return FALSE;
+  (VOID)f->Close(f);return TRUE;
+}
 EFI_STATUS GuBootLoadAssets(VOID) {
   static const CHAR16 *names[]={L"\\GPU4090-ASSETS\\booter_load_ad102.bin",L"\\GPU4090-ASSETS\\v67-ad102-610.43.03-four-plm.bin",
     L"\\GPU4090-ASSETS\\gsp_ga10x.bin",L"\\GPU4090-ASSETS\\gsp_boot_ad102.bin",L"\\GPU4090-ASSETS\\gsp_boot_desc_ad102.bin"};
